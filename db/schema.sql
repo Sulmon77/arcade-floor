@@ -1,4 +1,7 @@
--- Arcade floor database. Paste into the Supabase SQL editor and run once.
+-- Arcade floor database. Fresh installs: paste this whole file into the Supabase SQL editor and run once.
+-- Existing production already applied this file as migration "initial_schema".
+-- Later changes go in db/migrations/NNNN_name.sql and must also be copied into this file
+-- so a new project still gets the full current schema in one run.
 -- Rule of safety: tables live in the private schema "app", which the internet cannot reach.
 -- The web app can only call the functions in "public", and each one checks who is asking.
 
@@ -152,7 +155,7 @@ language plpgsql security definer set search_path = app, pg_temp as $$
 declare p people := app.who(p_token, '{owner,staff}'); a arcades;
 begin
   select * into a from arcades where id = p.arcade_id;
-  return jsonb_build_object('arcade', a.name, 'consoles', a.consoles, 'paused', a.paused,
+  return jsonb_build_object('arcade', a.name, 'consoles', a.consoles, 'paused', a.paused, 'round_to', a.round_to,
     'prices', (select coalesce(jsonb_agg(jsonb_build_object('id',id,'name',name,'game',game,'hour',hour) order by id),'[]') from prices where arcade_id = a.id and active),
     'open', (select coalesce(jsonb_agg(jsonb_build_object('id',x.id,'console',x.console,'name',x.price_name,'per_game',x.game>0,'games',x.games,
                'stopped',x.stopped is not null,'bill',app.bill(x),'seconds',floor(extract(epoch from coalesce(x.stopped,now()) - x.started)),
@@ -230,6 +233,37 @@ begin
 end $$;
 
 -- ---------- the owner ----------
+-- Watch-only snapshot for the owner's live home screen. Staff keep the operational floor.
+create function public.live(p_token text) returns jsonb
+language plpgsql security definer set search_path = app, pg_temp as $$
+declare p people := app.who(p_token, '{owner}'); a arcades; v_from timestamptz; v_slots int; v_busy int;
+begin
+  select * into a from arcades where id = p.arcade_id;
+  v_from := date_trunc('day', now() at time zone 'Africa/Nairobi') at time zone 'Africa/Nairobi';
+  select greatest(a.consoles, coalesce((select max(console) from plays where arcade_id = a.id and closed is null), 0)) into v_slots;
+  select count(*) into v_busy from plays where arcade_id = a.id and closed is null;
+  return jsonb_build_object(
+    'arcade', a.name, 'consoles', v_slots, 'paused', a.paused, 'round_to', a.round_to,
+    'playing', (select count(*) from plays where arcade_id = a.id and closed is null and stopped is null),
+    'waiting', (select count(*) from plays where arcade_id = a.id and closed is null and stopped is not null),
+    'busy', v_busy, 'idle', v_slots - v_busy,
+    'pending', (select coalesce(sum(app.bill(x)),0) from plays x where x.arcade_id = a.id and x.closed is null),
+    'today', jsonb_build_object(
+      'cash', (select coalesce(sum(coalesce(corrected,amount)),0) from plays where arcade_id = a.id and closed >= v_from and cancel_reason is null and pay = 'Cash'),
+      'mpesa', (select coalesce(sum(coalesce(corrected,amount)),0) from plays where arcade_id = a.id and closed >= v_from and cancel_reason is null and pay = 'M-Pesa'),
+      'sessions', (select count(*) from plays where arcade_id = a.id and closed >= v_from and cancel_reason is null)),
+    'open', (select coalesce(jsonb_agg(jsonb_build_object('id',x.id,'console',x.console,'name',x.price_name,'per_game',x.game>0,'games',x.games,
+               'stopped',x.stopped is not null,'bill',app.bill(x),'seconds',floor(extract(epoch from coalesce(x.stopped,now()) - x.started)),
+               'by',pe.name) order by x.console),'[]')
+             from plays x join people pe on pe.id = x.started_by where x.arcade_id = a.id and x.closed is null),
+    'recent', (select coalesce(jsonb_agg(t order by t.closed desc),'[]') from (
+        select x.closed, x.console, x.price_name as name, coalesce(x.corrected, x.amount) as amount, x.pay,
+               x.cancel_reason as cancelled, pe.name as staff
+        from plays x join people pe on pe.id = x.closed_by
+        where x.arcade_id = a.id and x.closed >= v_from
+        order by x.closed desc limit 8) t));
+end $$;
+
 create function public.report(p_token text, p_days int) returns jsonb
 language plpgsql security definer set search_path = app, pg_temp as $$
 declare p people := app.who(p_token, '{owner}'); v_from timestamptz; r jsonb;
@@ -358,7 +392,7 @@ revoke execute on all functions in schema app from public;
 do $$ declare f record; r text; begin
   for f in select p.oid::regprocedure as sig from pg_proc p where p.pronamespace = 'public'::regnamespace
     and p.proname in ('login','logout','floor','start_play','add_game','stop_play','pay_play','cancel_play','close_cash',
-      'report','correct_play','set_shop','save_price','save_staff','admin_list','admin_add','admin_pause','admin_reset_owner')
+      'live','report','correct_play','set_shop','save_price','save_staff','admin_list','admin_add','admin_pause','admin_reset_owner')
   loop
     execute format('revoke execute on function %s from public', f.sig);
     for r in select rolname from pg_roles where rolname in ('anon','authenticated') loop

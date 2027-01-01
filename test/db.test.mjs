@@ -28,12 +28,28 @@ await refused('cannot pay before stopping', () => rpc('pay_play', { p_token: S, 
 await rpc('stop_play', { p_token: S, p_play: play, p_stop: true });
 await rpc('pay_play', { p_token: S, p_play: play, p_how: 'Cash', p_code: '' });
 
+// owner live monitor
+let live = await rpc('live', { p_token: A });
+check('owner live sees today cash after a sale', live.today.cash === 100 && live.today.mpesa === 0 && live.today.sessions === 1);
+check('owner live sees idle consoles after the sale closed', live.busy === 0 && live.idle === 3 && live.playing === 0 && live.waiting === 0);
+check('owner live pending is zero when nothing is open', live.pending === 0);
+check('floor now returns the shop rounding', (await rpc('floor', { p_token: A })).round_to === 10);
+await refused('staff cannot open the live monitor', () => rpc('live', { p_token: S }), 'not allowed');
+await refused('admin cannot open an arcade live monitor', () => rpc('live', { p_token: admin }), 'not allowed');
+check('other owner live sees no money', (await rpc('live', { p_token: B })).today.cash === 0);
+
 // another arcade cannot see or touch it
 check('other owner sees no money', (await rpc('report', { p_token: B, p_days: 1 })).cash === 0);
 check('other owner sees no records', (await rpc('report', { p_token: B, p_days: 1 })).plays.length === 0);
 await refused('other owner cannot correct it', () => rpc('correct_play', { p_token: B, p_play: play, p_amount: 0, p_reason: 'steal' }));
 await rpc('start_play', { p_token: S, p_console: 2, p_price: priceA });
 const openA = (await rpc('floor', { p_token: S })).open[0].id;
+live = await rpc('live', { p_token: A });
+check('owner live sees the busy console, who started it, and a running bill', live.playing === 1 && live.busy === 1 && live.idle === 2 && live.open[0].console === 2 && live.open[0].by === 'joe' && live.open[0].bill >= 0 && live.pending === live.open[0].bill);
+await rpc('stop_play', { p_token: S, p_play: openA, p_stop: true });
+live = await rpc('live', { p_token: A });
+check('owner live sees a console waiting for payment', live.waiting === 1 && live.playing === 0 && live.open[0].stopped === true);
+await rpc('stop_play', { p_token: S, p_play: openA, p_stop: false });
 await refused('other arcade cannot cancel our session', () => rpc('cancel_play', { p_token: B, p_play: openA, p_reason: 'mischief' }));
 await refused('cannot use another arcade price', () => rpc('start_play', { p_token: S, p_console: 3, p_price: priceB }), 'price');
 await refused('other owner cannot change our price', () => rpc('save_price', { p_token: B, p_id: priceA, p_name: 'x', p_game: 1, p_hour: 0, p_active: true }));
@@ -62,6 +78,8 @@ await rpc('correct_play', { p_token: A, p_play: play, p_amount: 80, p_reason: 'g
 r = await rpc('report', { p_token: A, p_days: 1 });
 const row = r.plays.find(p => p.id === play);
 check('correction keeps both amounts', row.amount === 100 && row.corrected === 80 && r.cash === 80);
+live = await rpc('live', { p_token: A });
+check('owner live today cash uses the corrected amount', live.today.cash === 80);
 check('owner sees cancel and correction in the log', r.events.some(e => e.what.startsWith('Cancelled')) && r.events.some(e => e.what.startsWith('Corrected')));
 for (const q of ['delete from app.plays', 'delete from app.events', 'update app.closings set counted = 100']) {
   try { await db.query(q); check('cannot erase: ' + q, false); } catch { check('cannot erase: ' + q, true); }
